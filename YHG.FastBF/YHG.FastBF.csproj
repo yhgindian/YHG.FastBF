@@ -5,9 +5,12 @@
 		<Nullable>enable</Nullable>
 		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
 
+		<!-- Trim + Native AOT analyzers (IL2xxx/IL3xxx) chalu; package trimmable mark hota hai. -->
+		<IsAotCompatible>true</IsAotCompatible>
+
 		<!-- NuGet Package Metadata -->
 		<PackageId>YHG.FastBF</PackageId>
-		<Version>1.0.1</Version>
+		<Version>2.0.0</Version>
 		<Authors>Naveen Ojha</Authors>
 		<Company>YHGIndian</Company>
 		<Title>YHG.FastBF - High-Performance Binary Serializer</Title>

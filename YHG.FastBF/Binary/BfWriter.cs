@@ -7,12 +7,29 @@ using System.IO;
 using System.Linq;
 using System.Linq.Expressions;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using YHG.FastBF.Attributes;
+using YHG.FastBF.Metadata;
 
 namespace YHG.FastBF.Binary
 {
+    // BfWriter generic CLR object graphs ko reflection se serialize karta hai. Trim/AOT warnings yaha
+    // andar suppress hain, kyunki asli contract public entry point (WriteRootClass) par
+    // [RequiresUnreferencedCode]/[RequiresDynamicCode] se declare hai.
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Reflection-based path; WriteRootClass is annotated.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2055", Justification = "Reflection-based path; WriteRootClass is annotated.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2060", Justification = "Reflection-based path; WriteRootClass is annotated.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2065", Justification = "Reflection-based path; WriteRootClass is annotated.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2067", Justification = "Reflection-based path; WriteRootClass is annotated.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2070", Justification = "Reflection-based path; WriteRootClass is annotated.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "Reflection-based path; WriteRootClass is annotated.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Reflection-based path; WriteRootClass is annotated.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2077", Justification = "Reflection-based path; WriteRootClass is annotated.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2087", Justification = "Reflection-based path; WriteRootClass is annotated.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2090", Justification = "Reflection-based path; WriteRootClass is annotated.")]
+    [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Dynamic code is used only when RuntimeFeature.IsDynamicCodeSupported; MakeGenericType is covered by WriteRootClass annotation.")]
     public class BfWriter : BinaryWriter
     {
         private const string MsCorlibName = "mscorlib";
@@ -20,7 +37,7 @@ namespace YHG.FastBF.Binary
 
         private static readonly Regex CoreLibRegex = new(
             @"System\.Private\.CoreLib, Version=[\d.]+, Culture=neutral, PublicKeyToken=7cec85d7bea7798e",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant);
 
         private sealed class NameInfo
         {
@@ -65,6 +82,7 @@ namespace YHG.FastBF.Binary
             public Shape Kvp = null!;
             public Type KvpType = null!;
             public object Comparer = null!;
+            public BfDictionaryInfo? Meta;
         }
 
         private sealed class KvpArray
@@ -93,6 +111,11 @@ namespace YHG.FastBF.Binary
 
         public NrbfBindToNameBinderDelegate? Binder { get; set; } = null;
 
+        // set only while writing with a resolver: then nothing below uses reflection
+        private IBfTypeResolver? _resolver;
+        private IBfTypeResolver? _cacheOwner;
+        private readonly HashSet<Type> _comparerTypes = new();
+
         public BfWriter(Stream output) : base(output, Encoding.UTF8, leaveOpen: false) { }
 
         public BfWriter(Stream output, Encoding encoding, bool leaveOpen) : base(output, encoding, leaveOpen) { }
@@ -112,9 +135,39 @@ namespace YHG.FastBF.Binary
             return EnsureLibrary(assemblyName);
         }
 
+        /// <summary>
+        /// Writes the root object using a type resolver instead of reflection. Safe for trimming and Native AOT:
+        /// every class, list and dictionary that is reached has to be registered, otherwise
+        /// <see cref="BfTypeNotRegisteredException"/> is thrown (nothing is dropped silently).
+        /// </summary>
+        public void WriteRootClass<T>(T rootInstance, IBfTypeResolver resolver) where T : notnull
+        {
+            ArgumentNullException.ThrowIfNull(rootInstance);
+            ArgumentNullException.ThrowIfNull(resolver);
+
+            _resolver = resolver;
+            try { WriteRootCore(rootInstance); }
+            finally { _resolver = null; }
+        }
+
+        /// <summary>Writes the root object with reflection (JIT only; not for trimmed or Native AOT apps).</summary>
+        [RequiresUnreferencedCode("Uses reflection over the fields of the written types. Use WriteRootClass(obj, resolver) when trimming or using Native AOT.")]
+        [RequiresDynamicCode("Compiles expression trees. Use WriteRootClass(obj, resolver) when using Native AOT.")]
         public void WriteRootClass<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(T rootInstance) where T : notnull
         {
             ArgumentNullException.ThrowIfNull(rootInstance);
+            _resolver = null;
+            WriteRootCore(rootInstance);
+        }
+
+        private void WriteRootCore(object rootInstance)
+        {
+            if (!ReferenceEquals(_cacheOwner, _resolver))
+            {
+                // caches hold type info from one mode only
+                _nameCache.Clear(); _descCache.Clear(); _shapeCache.Clear(); _dictCache.Clear(); _comparerCache.Clear(); _comparerTypes.Clear();
+                _cacheOwner = _resolver;
+            }
 
             _nextId = 1;
             _libraries.Clear();
@@ -174,7 +227,15 @@ namespace YHG.FastBF.Binary
             }
 
             Type t = obj.GetType();
-            if (!t.IsValueType && IsDictionaryType(t))
+            if (_resolver != null && !t.IsValueType)
+            {
+                if (_resolver.GetDictionary(t) != null)
+                {
+                    WriteDictionaryRecord(obj, t, id);
+                    return;
+                }
+            }
+            else if (!t.IsValueType && IsDictionaryType(t))
             {
                 WriteDictionaryRecord(obj, t, id);
                 return;
@@ -316,7 +377,7 @@ namespace YHG.FastBF.Binary
             DictInfo info = GetDictInfo(dictType);
 
             var items = new List<KeyValuePair<object?, object?>>();
-            foreach (var kv in EnumeratePairs(dict)) items.Add(kv);
+            foreach (var kv in info.Meta != null ? info.Meta.Enumerate(dict) : EnumeratePairs(dict)) items.Add(kv);
 
             int count = items.Count;
             var ka = new KvpArray(info, items);
@@ -378,6 +439,30 @@ namespace YHG.FastBF.Binary
         private DictInfo GetDictInfo(Type dictType)
         {
             if (_dictCache.TryGetValue(dictType, out var cached)) return cached;
+
+            if (_resolver != null)
+            {
+                BfDictionaryInfo meta = _resolver.GetDictionary(dictType) ?? throw new BfTypeNotRegisteredException(dictType);
+                _comparerTypes.Add(meta.Comparer.GetType());
+                NameInfo mdn = ResolveName(dictType);
+                NameInfo mkn = ResolveName(meta.PairType);
+                var minfo = new DictInfo
+                {
+                    Meta = meta,
+                    Comparer = meta.Comparer,
+                    KvpType = meta.PairType,
+                    Dict = new Shape(mdn.TypeName, mdn.Assembly, mdn.IsSystem,
+                        new[] { "Version", "Comparer", "HashSize", "KeyValuePairs" },
+                        new[] { PrimDesc(8), Describe(meta.Comparer.GetType()), PrimDesc(8), Describe(meta.PairArrayType) },
+                        null),
+                    Kvp = new Shape(mkn.TypeName, mkn.Assembly, mkn.IsSystem,
+                        new[] { "key", "value" },
+                        new[] { Describe(meta.KeyType), Describe(meta.ValueType) },
+                        null)
+                };
+                _dictCache[dictType] = minfo;
+                return minfo;
+            }
 
             Type[] kv = GetKeyValueTypes(dictType);
             Type keyType = kv[0], valueType = kv[1];
@@ -559,11 +644,23 @@ namespace YHG.FastBF.Binary
             string typeName = RawName(type);
             string? asm = RuntimeAssemblyName(type);
 
-            var bfTypeAttr = type.GetCustomAttribute<BfTypeAttribute>();
-            if (bfTypeAttr != null)
+            if (_resolver != null)
             {
-                if (!string.IsNullOrEmpty(bfTypeAttr.TypeName)) typeName = bfTypeAttr.TypeName;
-                if (!string.IsNullOrEmpty(bfTypeAttr.AssemblyName)) asm = bfTypeAttr.AssemblyName;
+                BfTypeInfo? ti = _resolver.GetTypeInfo(type);
+                if (ti != null)
+                {
+                    if (!string.IsNullOrEmpty(ti.TypeName)) typeName = ti.TypeName;
+                    if (!string.IsNullOrEmpty(ti.AssemblyName)) asm = ti.AssemblyName;
+                }
+            }
+            else
+            {
+                var bfTypeAttr = type.GetCustomAttribute<BfTypeAttribute>();
+                if (bfTypeAttr != null)
+                {
+                    if (!string.IsNullOrEmpty(bfTypeAttr.TypeName)) typeName = bfTypeAttr.TypeName;
+                    if (!string.IsNullOrEmpty(bfTypeAttr.AssemblyName)) asm = bfTypeAttr.AssemblyName;
+                }
             }
 
             Binder?.Invoke(type, ref asm, ref typeName);
@@ -636,6 +733,10 @@ namespace YHG.FastBF.Binary
                     new[] { "value__" }, new[] { PrimDesc(code) }, null)
                 { IsEnum = true };
             }
+            else if (_resolver != null)
+            {
+                shape = BuildResolvedShape(t, n);
+            }
             else
             {
                 var fields = new List<FieldInfo>();
@@ -659,6 +760,42 @@ namespace YHG.FastBF.Binary
 
             _shapeCache[t] = shape;
             return shape;
+        }
+
+        private Shape BuildResolvedShape(Type t, NameInfo n)
+        {
+            BfListInfo? li = _resolver!.GetList(t);
+            if (li != null)
+            {
+                // same members as List<T> has in a BinaryFormatter stream
+                return new Shape(n.TypeName, n.Assembly, n.IsSystem,
+                    new[] { "_items", "_size", "_version" },
+                    new[] { Describe(li.ItemsArrayType), PrimDesc(8), PrimDesc(8) },
+                    o => new object?[] { li.ToArray(o), li.Count(o), li.Count(o) });
+            }
+
+            // the key comparer of a dictionary is written as a class record without members
+            if (_comparerTypes.Contains(t))
+                return new Shape(n.TypeName, n.Assembly, n.IsSystem, Array.Empty<string>(), Array.Empty<TypeDesc>(), static _ => Array.Empty<object?>());
+
+            BfTypeInfo info = _resolver.GetTypeInfo(t) ?? throw new BfTypeNotRegisteredException(t);
+            BfMember[] members = new BfMember[info.Members.Count];
+            for (int i = 0; i < members.Length; i++) members[i] = info.Members[i];
+
+            var names = new string[members.Length];
+            var descs = new TypeDesc[members.Length];
+            for (int i = 0; i < members.Length; i++)
+            {
+                names[i] = members[i].Name;
+                descs[i] = Describe(members[i].MemberType);
+            }
+
+            return new Shape(n.TypeName, n.Assembly, n.IsSystem, names, descs, o =>
+            {
+                var values = new object?[members.Length];
+                for (int i = 0; i < values.Length; i++) values[i] = members[i].Getter(o);
+                return values;
+            });
         }
 
         private static Func<object, object?[]> CreateFieldAccessor(Type type, List<FieldInfo> fields)

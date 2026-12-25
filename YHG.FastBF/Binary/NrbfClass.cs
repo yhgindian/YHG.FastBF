@@ -1,110 +1,241 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Globalization;
 
 namespace YHG.FastBF.Binary
 {
-    public sealed class NrbfClass
+    /// <summary>
+    /// Represents an untyped NRBF Class record graph.
+    /// Provides 100% Native AOT dynamic access without runtime reflection or IL generation.
+    /// </summary>
+    public class NrbfClass
     {
-        public int ObjectId { get; internal set; }
-        public string ClassName { get; internal set; } = string.Empty;
-        public string[] MemberNames { get; internal set; } = Array.Empty<string>();
-        public object?[] Values { get; internal set; } = Array.Empty<object?>();
+        private string[] _memberNames = Array.Empty<string>();
+        private object?[] _values = Array.Empty<object?>();
 
-        public object? this[string name] => Get(name);
+        public int ObjectId { get; set; }
+        public string ClassName { get; set; } = string.Empty;
 
-        public int IndexOf(string name)
+        public string[] MemberNames
         {
-            for (int i = 0; i < MemberNames.Length; i++)
-            {
-                if (string.Equals(MemberNames[i], name, StringComparison.OrdinalIgnoreCase))
-                    return i;
-            }
+            get => _memberNames;
+            set => _memberNames = value ?? Array.Empty<string>();
+        }
 
-            for (int i = 0; i < MemberNames.Length; i++)
+        public object?[] Values
+        {
+            get => _values;
+            set => _values = value ?? Array.Empty<object?>();
+        }
+
+        #region Constructors
+
+        public NrbfClass() { }
+
+        public NrbfClass(string className)
+        {
+            ClassName = className;
+        }
+
+        public NrbfClass(string className, string[] memberNames, object?[] values)
+        {
+            ClassName = className;
+            MemberNames = memberNames;
+            Values = values;
+        }
+
+        #endregion
+
+        #region Indexer & Dynamic Access
+
+        /// <summary>
+        /// Gets or sets a field value by its member name.
+        /// If setting a property that doesn't exist, it dynamically expands the schema.
+        /// </summary>
+        public object? this[string memberName]
+        {
+            get
             {
-                if (MemberNames[i].EndsWith("+" + name, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(MemberNames[i], "<" + name + ">k__BackingField", StringComparison.OrdinalIgnoreCase))
+                int idx = IndexOfMember(memberName);
+                return idx >= 0 && idx < _values.Length ? _values[idx] : null;
+            }
+            set
+            {
+                int idx = IndexOfMember(memberName);
+                if (idx >= 0)
                 {
-                    return i;
+                    _values[idx] = value;
+                }
+                else
+                {
+                    int oldLen = _memberNames.Length;
+                    Array.Resize(ref _memberNames, oldLen + 1);
+                    Array.Resize(ref _values, oldLen + 1);
+                    _memberNames[oldLen] = memberName;
+                    _values[oldLen] = value;
                 }
             }
+        }
 
+        private int IndexOfMember(string name)
+        {
+            for (int i = 0; i < _memberNames.Length; i++)
+            {
+                if (string.Equals(_memberNames[i], name, StringComparison.OrdinalIgnoreCase))
+                    return i;
+            }
             return -1;
         }
 
-        public object? Get(string name)
+        public bool Contains(string memberName) => IndexOfMember(memberName) >= 0;
+
+        #endregion
+
+        #region Fluent API
+
+        /// <summary>
+        /// Adds or updates a field fluent-style: new NrbfClass("Header").Set("author", "Naveen")
+        /// </summary>
+        public NrbfClass Set(string memberName, object? value)
         {
-            int i = IndexOf(name);
-            return i < 0 ? null : Values[i];
+            this[memberName] = value;
+            return this;
         }
 
-        public string GetString(string name, string fallback = "") =>
-            Get(name)?.ToString() ?? fallback;
+        #endregion
 
-        public int GetInt32(string name, int fallback = 0) =>
-            Get(name) != null ? ToInt(Get(name)!) : fallback;
+        #region Safe AOT Primitive Extractors
 
-        public long GetInt64(string name, long fallback = 0) =>
-            Get(name) is long l ? l : (Get(name) != null ? ToInt(Get(name)!) : fallback);
-
-        public float GetSingle(string name, float fallback = 0f) =>
-            Get(name) != null ? ToFloat(Get(name)!) : fallback;
-
-        public double GetDouble(string name, double fallback = 0.0) =>
-            Get(name) is double d ? d : (Get(name) != null ? ToFloat(Get(name)!) : fallback);
-
-        public bool GetBoolean(string name, bool fallback = false) =>
-            Get(name) != null ? ToBool(Get(name)!) : fallback;
-
-        public T? GetClass<T>(string name) where T : class, IBfReadable, new()
+        /// <summary>
+        /// Type-safe getter with fallback.
+        /// </summary>
+        public T? Get<T>(string memberName, T? defaultValue = default)
         {
-            if (Get(name) is NrbfClass subClass)
+            object? val = this[memberName];
+            if (val == null) return defaultValue;
+
+            if (val is T typedVal) return typedVal;
+
+            Type targetType = typeof(T);
+
+            if (targetType == typeof(int)) return (T)(object)ToInt(val);
+            if (targetType == typeof(float)) return (T)(object)ToFloat(val);
+            if (targetType == typeof(double)) return (T)(object)ToDouble(val);
+            if (targetType == typeof(long)) return (T)(object)ToLong(val);
+            if (targetType == typeof(bool)) return (T)(object)ToBool(val);
+            if (targetType == typeof(string)) return (T)(object)(val.ToString() ?? string.Empty);
+            if (targetType == typeof(byte[])) return val is byte[] b ? (T)(object)b : defaultValue;
+
+            try
             {
-                var inst = new T();
-                inst.ReadBf(subClass);
-                return inst;
+                return (T)Convert.ChangeType(val, targetType, CultureInfo.InvariantCulture);
             }
-            return null;
+            catch
+            {
+                return defaultValue;
+            }
         }
 
-        public static int ToInt(object? v) => v switch
+        public static int ToInt(object? val)
         {
-            int i => i,
-            byte b => b,
-            short s => s,
-            ushort us => us,
-            uint ui => (int)ui,
-            long l => (int)l,
-            bool bo => bo ? 1 : 0,
-            float f => (int)f,
-            double d => (int)d,
-            NrbfClass c when c.IndexOf("value__") >= 0 => ToInt(c.Get("value__")),
-            _ => 0
-        };
-
-        public static float ToFloat(object? v) => v switch
-        {
-            float f => f,
-            double d => (float)d,
-            decimal m => (float)m,
-            null => 0f,
-            _ => ToInt(v)
-        };
-
-        public static bool ToBool(object? v) => v is bool b ? b : ToInt(v) != 0;
-
-        public IEnumerable<(object? Key, object? Value)> GetDictionaryPairs()
-        {
-            object? rawPairs = Get("KeyValuePairs");
-            if (rawPairs is not object?[] arr) yield break;
-
-            foreach (object? item in arr)
+            // Agar val ek NrbfClass hai (jaise Enum record jisme "value__" field hota hai)
+            if (val is NrbfClass rc)
             {
-                if (item is NrbfClass kv)
+                if (rc.Contains("value__"))
+                    return ToInt(rc["value__"]);
+            }
+
+            return val switch
+            {
+                null => 0,
+                int i => i,
+                short s => s,
+                byte b => b,
+                long l => (int)l,
+                uint u => (int)u,
+                float f => (int)f,
+                double d => (int)d,
+                string str when int.TryParse(str, NumberStyles.Any, CultureInfo.InvariantCulture, out int parsed) => parsed,
+                _ => 0
+            };
+        }
+
+        public static float ToFloat(object? val)
+        {
+            return val switch
+            {
+                null => 0f,
+                float f => f,
+                double d => (float)d,
+                int i => i,
+                long l => l,
+                string str when float.TryParse(str, NumberStyles.Any, CultureInfo.InvariantCulture, out float parsed) => parsed,
+                _ => 0f
+            };
+        }
+
+        public static double ToDouble(object? val)
+        {
+            return val switch
+            {
+                null => 0.0,
+                double d => d,
+                float f => f,
+                int i => i,
+                long l => l,
+                string str when double.TryParse(str, NumberStyles.Any, CultureInfo.InvariantCulture, out double parsed) => parsed,
+                _ => 0.0
+            };
+        }
+
+        public static long ToLong(object? val)
+        {
+            return val switch
+            {
+                null => 0L,
+                long l => l,
+                int i => i,
+                short s => s,
+                byte b => b,
+                string str when long.TryParse(str, NumberStyles.Any, CultureInfo.InvariantCulture, out long parsed) => parsed,
+                _ => 0L
+            };
+        }
+
+        public static bool ToBool(object? val)
+        {
+            return val switch
+            {
+                null => false,
+                bool b => b,
+                int i => i != 0,
+                long l => l != 0,
+                string str when bool.TryParse(str, out bool parsed) => parsed,
+                _ => false
+            };
+        }
+
+        #endregion
+
+        #region Dictionary Enumeration Helper
+
+        /// <summary>
+        /// Reads serialized KeyValuePairs from a dictionary record graph without generic reflection.
+        /// </summary>
+        public IEnumerable<KeyValuePair<object?, object?>> GetDictionaryPairs()
+        {
+            object? kvpObj = this["KeyValuePairs"];
+            if (kvpObj is not object?[] kvpArray) yield break;
+
+            foreach (object? item in kvpArray)
+            {
+                if (item is NrbfClass entryClass)
                 {
-                    yield return (kv.Get("key") ?? kv.Get("Key"), kv.Get("value") ?? kv.Get("Value"));
+                    yield return new KeyValuePair<object?, object?>(entryClass["key"], entryClass["value"]);
                 }
             }
         }
+
+        #endregion
     }
 }

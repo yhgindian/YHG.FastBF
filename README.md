@@ -5,7 +5,7 @@ A high-performance, zero-dependency [MS-NRBF] (BinaryFormatter) serialization an
 [![NuGet Version](https://img.shields.io/nuget/v/YHG.FastBF.svg)](https://www.nuget.org/packages/YHG.FastBF)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![.NET Version](https://img.shields.io/badge/.NET-8.0%20%7C%209.0%20%7C%2010.0-purple.svg)](https://dotnet.microsoft.com/)
-[![Native AOT](https://img.shields.io/badge/Native%20AOT-Supported-brightgreen.svg)](https://learn.microsoft.com/en-us/dotnet/core/deploying/native-aot/)
+[![Native AOT](https://img.shields.io/badge/Native%20AOT-reflection--free%20API-brightgreen.svg)](https://learn.microsoft.com/en-us/dotnet/core/deploying/native-aot/)
 
 ---
 
@@ -20,8 +20,8 @@ Starting with .NET 8 and .NET 9, Microsoft marked `BinaryFormatter` obsolete and
 ## Features
 
 - **Protocol Compliant:** Fully implements major wire tags of the `[MS-NRBF]` specification.
-- **Native AOT & Trimming Ready:** Fully annotated with `[DynamicallyAccessedMembers]` to preserve metadata during IL trimming; executes reliably under Native AOT environments.
-- **High Throughput:** Dynamic compiled `Expression` trees replace slow runtime reflection with fast member extractors, utilizing internal interpreted execution fallback on Native AOT targets.
+- **Native AOT & Trimming:** Reading (`IBfReadable`) and writing with a `BfTypeRegistry` use no reflection and no runtime code generation. The reflection based `WriteRootClass(obj)` is still there for JIT apps and is marked `[RequiresUnreferencedCode]` / `[RequiresDynamicCode]`.
+- **Throughput:** The reflection writer uses compiled `Expression` trees, or plain `FieldInfo` access when dynamic code is not available.
 - **Cross-Framework Interoperability:** Automatically aliases modern `System.Private.CoreLib` types to legacy `mscorlib, Version=4.0.0.0` for backward compatibility with Unity and .NET Framework.
 - **Graph Resolution:** Multi-pass object tracking resolves circular references and shared object instances safely.
 - **Dictionary & Collection Hydration:** Native support for generic dictionaries, key-value pair arrays, and primitive lists.
@@ -45,66 +45,66 @@ Install-Package YHG.FastBF
 
 ## Quick Start
 
-### 1. Model Definition
+### 1. Model
 
-You can map legacy or custom property names using attributes:
+A type that should be read implements `IBfReadable`. `NrbfClass` is the untyped record graph of the stream, so reading needs no reflection:
 
 ```csharp
 using System.Collections.Generic;
-using YHG.FastBF.Attributes;
+using YHG.FastBF.Abstractions;
+using YHG.FastBF.Binary;
 
-[BfType("GameData.PlayerProfile", "Assembly-CSharp")]
-public class PlayerProfile : IBfDeserialized
+[Serializable]
+public sealed class PlayerProfile : IBfReadable, IBfDeserialized
 {
-    [BfProperty("player_level")]
     public int Level { get; set; }
-
     public string PlayerName { get; set; } = string.Empty;
-
     public Dictionary<string, int> Inventory { get; set; } = new();
 
-    [BfIgnore]
-    public int EphemeralCache { get; set; }
-
-    public void OnDeserialized()
+    public void ReadBf(NrbfClass record)
     {
-        // Executed immediately after hydration completes
+        // auto-property backing fields are stored as "<Name>k__BackingField"
+        Level = record.Get<int>("<Level>k__BackingField");
+        PlayerName = record.Get<string>("<PlayerName>k__BackingField") ?? string.Empty;
+
+        if (record["<Inventory>k__BackingField"] is NrbfClass dict)
+        {
+            foreach (var pair in dict.GetDictionaryPairs())
+                Inventory[(string)pair.Key!] = NrbfClass.ToInt(pair.Value);
+        }
     }
+
+    public void OnDeserialized() { }
 }
 ```
 
-### 2. Writing (Serialization)
+### 2. Writing (Native AOT safe)
+
+Register every class, array, list and dictionary that is written. Nothing is dropped silently: a type that is not registered throws `BfTypeNotRegisteredException`.
 
 ```csharp
-using System.IO;
-using System.Collections.Generic;
 using YHG.FastBF.Binary;
+using YHG.FastBF.Metadata;
 
-var profile = new PlayerProfile
-{
-    Level = 50,
-    PlayerName = "Commander",
-    Inventory = new Dictionary<string, int>
-    {
-        { "HealthPotion", 10 },
-        { "GoldCoins", 2500 }
-    }
-};
+var registry = new BfTypeRegistry()
+    .Dictionary<string, int>()
+    .Class(() => new PlayerProfile(), c => c
+        .Property("Level", o => o.Level, (o, v) => o.Level = v)
+        .Property("PlayerName", o => o.PlayerName, (o, v) => o.PlayerName = v)
+        .Property("Inventory", o => o.Inventory, (o, v) => o.Inventory = v));
 
 using (var stream = File.Create("savedata.bin"))
 using (var writer = new BfWriter(stream))
 {
-    writer.WriteRootClass(profile);
+    writer.WriteRootClass(profile, registry);
 }
 ```
 
-### 3. Reading (Deserialization)
+Apps that are not trimmed or compiled with Native AOT can skip the registry and let FastBF use reflection: `writer.WriteRootClass(profile);`
+
+### 3. Reading
 
 ```csharp
-using System;
-using System.IO;
-using YHG.FastBF.Binary;
-
 using (var stream = File.OpenRead("savedata.bin"))
 using (var reader = new BfReader(stream))
 {
@@ -112,6 +112,14 @@ using (var reader = new BfReader(stream))
     Console.WriteLine($"Loaded: {profile.PlayerName} (Level {profile.Level})");
 }
 ```
+
+The stream can come from FastBF or from a real `BinaryFormatter`. Both directions are tested against it.
+
+### Upgrading from 1.x
+
+- `ReadRootClass<T>()` no longer uses reflection. `T` has to implement `IBfReadable` (see above), or use `ReadRawRoot()` to work with the `NrbfClass` graph directly.
+- `IBfReadable` and `IBfDeserialized` moved to the `YHG.FastBF.Abstractions` namespace.
+- `WriteRootClass(obj)` still works with reflection. Use `WriteRootClass(obj, registry)` for trimmed or Native AOT apps.
 
 ---
 
