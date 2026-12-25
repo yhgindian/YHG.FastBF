@@ -10,7 +10,7 @@
 
 		<!-- NuGet Package Metadata -->
 		<PackageId>YHG.FastBF</PackageId>
-		<Version>2.0.0</Version>
+		<Version>2.1.1</Version>
 		<Authors>Naveen Ojha</Authors>
 		<Company>YHGIndian</Company>
 		<Title>YHG.FastBF - High-Performance Binary Serializer</Title>

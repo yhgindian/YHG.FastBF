@@ -16,6 +16,23 @@ public sealed class SettingsData : IBfReadable
     }
 }
 
+[Serializable] public class Node : IBfSerializable
+{
+    public string Name; public Mode Kind; public Node Self, Friend; public List<Node> Children;
+    public Dictionary<int, Node> ById; public int[] Numbers; public string[] Tags;
+    public void WriteBf(NrbfClass r)
+    {
+        r.Set("Name", Name); r.Set("Kind", Kind); r.Set("Self", Self); r.Set("Friend", Friend);
+        r.SetList("Children", Children); r.SetDict("ById", ById); r.Set("Numbers", Numbers); r.SetArray("Tags", Tags);
+    }
+    public void ReadBf(NrbfClass r)
+    {
+        Name = r.Get<string>("Name"); Kind = r.Get<Mode>("Kind"); Self = r.GetObject<Node>("Self"); Friend = r.GetObject<Node>("Friend");
+        Children = r.GetObjectList<Node>("Children"); ById = r.GetObjectDict<int, Node>("ById");
+        Numbers = r.GetArray<int>("Numbers"); Tags = r.GetArray<string>("Tags");
+    }
+}
+
 [Serializable] public enum Mode { A = 1, B = 2 }
 [Serializable] public struct Vec { public float X, Y; }
 [Serializable] public class Child { public string Name; public int Score; }
@@ -89,6 +106,15 @@ static class T
         try { var ms = new MemoryStream(); using (var w = new BfWriter(ms, System.Text.Encoding.UTF8, true)) w.WriteRootClass(p, ProfileReg()); ms.Position = 0; Check("profile: registry writer -> BinaryFormatter", SameProfile(p, (Profile)new BinaryFormatter().Deserialize(ms))); } catch (Exception e) { Check("7a: " + e, false); }
         try { var ms = new MemoryStream(); using (var w = new BfWriter(ms, System.Text.Encoding.UTF8, true)) w.WriteRootClass(p); ms.Position = 0; Check("profile: reflection writer -> BinaryFormatter", SameProfile(p, (Profile)new BinaryFormatter().Deserialize(ms))); } catch (Exception e) { Check("7b: " + e, false); }
         try { var ms = new MemoryStream(); using (var w = new BfWriter(ms, System.Text.Encoding.UTF8, true)) w.WriteRootClass(p, new BfTypeRegistry()); Check("missing registration throws", false); } catch (BfTypeNotRegisteredException) { Check("missing registration throws", true); } catch (Exception e) { Check("7c wrong ex " + e.GetType(), false); }
+
+        // 9. IBfSerializable writer (no registry) -> real BinaryFormatter and back
+        var kid = new Node { Name = "kid", Children = new(), ById = new(), Numbers = new int[0], Tags = new string[0] };
+        var n = new Node { Name = "root", Kind = Mode.B, Friend = kid, Children = new() { kid }, ById = new() { { 3, kid } }, Numbers = new[] { 1, 2 }, Tags = new[] { "a", null } };
+        n.Self = n;
+        bool SameNode(Node q) => q.Name == "root" && q.Kind == Mode.B && ReferenceEquals(q.Self, q) && ReferenceEquals(q.Friend, q.Children[0])
+            && ReferenceEquals(q.Friend, q.ById[3]) && q.Friend.Name == "kid" && q.Numbers.SequenceEqual(n.Numbers) && q.Tags.SequenceEqual(n.Tags);
+        try { var ms = new MemoryStream(); using (var w = new BfWriter(ms, System.Text.Encoding.UTF8, true)) w.WriteBfRoot(n); ms.Position = 0; Check("serializable: WriteBfRoot -> BinaryFormatter", SameNode((Node)new BinaryFormatter().Deserialize(ms))); ms.Position = 0; using var r = new BfReader(ms); Check("serializable: WriteBfRoot -> FastBF reader", SameNode(r.ReadRootClass<Node>())); } catch (Exception e) { Check("9: " + e, false); }
+        try { var ms = new MemoryStream(); new BinaryFormatter().Serialize(ms, n); ms.Position = 0; using var r = new BfReader(ms); Check("serializable: BinaryFormatter -> FastBF reader", SameNode(r.ReadRootClass<Node>())); } catch (Exception e) { Check("10: " + e, false); }
 
         // 8. reader error handling: garbage / truncated stream must throw, not hang
         try { using var r = new BfReader(new MemoryStream(new byte[] { 1, 2, 3 })); r.ReadRootClass<SettingsData>(); Check("garbage throws", false); } catch (Exception) { Check("garbage throws", true); }

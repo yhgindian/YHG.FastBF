@@ -1,4 +1,4 @@
-# YHG.FastBF
+﻿# YHG.FastBF
 
 A high-performance, zero-dependency [MS-NRBF] (BinaryFormatter) serialization and deserialization engine for modern .NET.
 
@@ -149,3 +149,45 @@ The stream can come from FastBF or from a real `BinaryFormatter`. Both direction
 ## License
 
 This project is licensed under the [MIT License](LICENSE).
+
+## IBfSerializable (2.1.0): read and write without a registry
+
+Works with Native AOT. No reflection.
+
+```csharp
+public class Texture : IBfSerializable
+{
+    public string name = "";
+    public int width;
+
+    public void WriteBf(NrbfClass r)
+    {
+        r.Set("name", name);
+        r.Set("width", width);
+    }
+
+    public void ReadBf(NrbfClass r)
+    {
+        name = r.Get<string>("name") ?? "";
+        width = r.Get<int>("width");
+    }
+}
+
+using (var w = new BfWriter(File.Create("t.bin")))
+    w.WriteBfRoot(new Texture { name = "wood", width = 64 });
+
+using (var rd = new BfReader(File.OpenRead("t.bin")))
+{
+    var t = rd.ReadRootClass<Texture>();
+}
+```
+
+| Value | Write | Read |
+|---|---|---|
+| number, bool, string, enum, DateTime, primitive array | `Set` | `Get<T>` |
+| class / struct | `Set` | `GetObject<T>` / `GetStruct<T>` |
+| array | `SetArray` | `GetArray<T>` / `GetObjectArray<T>` / `GetStructArray<T>` |
+| List | `SetList` | `GetList<T>` / `GetObjectList<T>` / `GetStructList<T>` |
+| Dictionary | `SetDict` | `GetDict<K,V>` / `GetObjectDict<K,V>` / `GetObjectArrayDict<K,V>` |
+
+Collections inside collections and dictionaries with struct values have no read helper.

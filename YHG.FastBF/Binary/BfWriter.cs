@@ -10,6 +10,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using YHG.FastBF.Abstractions;
 using YHG.FastBF.Attributes;
 using YHG.FastBF.Metadata;
 
@@ -116,6 +117,10 @@ namespace YHG.FastBF.Binary
         private IBfTypeResolver? _cacheOwner;
         private readonly HashSet<Type> _comparerTypes = new();
 
+        // set only during WriteBfRoot
+        private BfTypeRegistry? _auto;
+        private readonly Dictionary<Type, Shape> _recordShapes = new();
+
         public BfWriter(Stream output) : base(output, Encoding.UTF8, leaveOpen: false) { }
 
         public BfWriter(Stream output, Encoding encoding, bool leaveOpen) : base(output, encoding, leaveOpen) { }
@@ -148,6 +153,21 @@ namespace YHG.FastBF.Binary
             _resolver = resolver;
             try { WriteRootCore(rootInstance); }
             finally { _resolver = null; }
+        }
+
+        /// <summary>
+        /// Writes an <see cref="IBfSerializable"/> object graph. No reflection and no registry: safe for trimming and Native AOT.
+        /// </summary>
+        public void WriteBfRoot<T>(T rootInstance) where T : IBfSerializable
+        {
+            ArgumentNullException.ThrowIfNull(rootInstance);
+
+            // filled by SetList / SetDict / SetArray while the objects are written
+            var registry = new BfTypeRegistry();
+            _auto = registry;
+            _resolver = registry;
+            try { WriteRootCore(rootInstance); }
+            finally { _resolver = null; _auto = null; _recordShapes.Clear(); }
         }
 
         /// <summary>Writes the root object with reflection (JIT only; not for trimmed or Native AOT apps).</summary>
@@ -226,6 +246,12 @@ namespace YHG.FastBF.Binary
                     return;
             }
 
+            if (_auto != null && obj is IBfSerializable serializable)
+            {
+                WriteSerializable(serializable, id);
+                return;
+            }
+
             Type t = obj.GetType();
             if (_resolver != null && !t.IsValueType)
             {
@@ -243,6 +269,35 @@ namespace YHG.FastBF.Binary
 
             Shape shape = GetShape(t);
             WriteClassRecord(shape, id, ValuesOf(shape, obj));
+        }
+
+        private void WriteSerializable(IBfSerializable obj, int id)
+        {
+            var record = new NrbfClass { Registry = _auto };
+            obj.WriteBf(record);
+
+            Type t = obj.GetType();
+            string[] names = record.MemberNames;
+            var members = new TypeDesc[names.Length];
+            for (int i = 0; i < names.Length; i++) members[i] = Describe(record.DeclaredType(names[i]));
+
+            // the metadata is shared only while objects of a type write the same members
+            if (!_recordShapes.TryGetValue(t, out Shape? shape) || !SameMembers(shape, names, members))
+            {
+                NameInfo n = ResolveName(t);
+                shape = new Shape(n.TypeName, n.Assembly, n.IsSystem, names, members, null);
+                _recordShapes[t] = shape;
+            }
+
+            WriteClassRecord(shape, id, record.Values);
+        }
+
+        private static bool SameMembers(Shape shape, string[] names, TypeDesc[] members)
+        {
+            if (shape.Names.Length != names.Length) return false;
+            for (int i = 0; i < names.Length; i++)
+                if (shape.Names[i] != names[i] || !ReferenceEquals(shape.Members[i], members[i])) return false;
+            return true;
         }
 
         private static object?[] ValuesOf(Shape shape, object obj)
@@ -347,6 +402,12 @@ namespace YHG.FastBF.Binary
 
             if (t.IsValueType && declared == t)
             {
+                if (_auto != null && val is IBfSerializable serializable)
+                {
+                    WriteSerializable(serializable, _nextId++);
+                    return;
+                }
+
                 Shape sh = GetShape(t);
                 WriteClassRecord(sh, _nextId++, ValuesOf(sh, val));
                 return;

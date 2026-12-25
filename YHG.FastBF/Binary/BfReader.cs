@@ -77,6 +77,7 @@ namespace YHG.FastBF.Binary
         {
             NrbfClass rawRoot = ReadRawRoot();
             T target = new();
+            rawRoot.Instance = target; // so that references back to the root give this object
             target.ReadBf(rawRoot);
 
             if (target is IBfDeserialized cb)

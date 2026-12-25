@@ -8,7 +8,7 @@ namespace YHG.FastBF.Binary
     /// Represents an untyped NRBF Class record graph.
     /// Provides 100% Native AOT dynamic access without runtime reflection or IL generation.
     /// </summary>
-    public class NrbfClass
+    public partial class NrbfClass
     {
         private string[] _memberNames = Array.Empty<string>();
         private object?[] _values = Array.Empty<object?>();
@@ -111,12 +111,23 @@ namespace YHG.FastBF.Binary
         /// </summary>
         public T? Get<T>(string memberName, T? defaultValue = default)
         {
-            object? val = this[memberName];
+            return ConvertTo(this[memberName], defaultValue);
+        }
+
+        private static T? ConvertTo<T>(object? val, T? defaultValue)
+        {
             if (val == null) return defaultValue;
 
             if (val is T typedVal) return typedVal;
 
             Type targetType = typeof(T);
+
+            if (targetType.IsEnum)
+            {
+                object? raw = val is NrbfClass e ? e["value__"] : val;
+                if (raw is null or NrbfClass) return defaultValue;
+                return (T)Enum.ToObject(targetType, raw);
+            }
 
             if (targetType == typeof(int)) return (T)(object)ToInt(val);
             if (targetType == typeof(float)) return (T)(object)ToFloat(val);
